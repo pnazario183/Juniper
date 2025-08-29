@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""
+SRX policy generator (cross-firewall aware, untrust fallback, merged duplicates)
+
+Rules implemented:
+- Evaluate each firewall independently using its zone_mapping_*.csv.
+- If an IP doesn't match a device's mapping, map it to 'untrust'.
+- Exclude policies where from-zone == to-zone (on that firewall).
+- Merge duplicate policies that share (from_zone, to_zone, policy_name, src, dst, action) by
+  consolidating their applications.
+- Do NOT create application-sets; emit individual application matches (tcp-<port>, udp-<port>).
+- Deterministic sorting across sections for stable diffs.
+
+Input expectations:
+- Request CSV must include columns (case/spacing flexible): 
+  Source_Hostname, Source_Address, Destination_Hostname, Destination_Address, Application, Action, Policy_Name
+- Zone mapping CSVs must include columns: Network, Zone
+"""
+
+import os
+import re
+import ipaddress
+import argparse
+from collections import defaultdict
+import pandas as pd
+
+
+# ---------------------- Parsing / normalization ----------------------
+
+def parse_port_tokens(app_field: str):
+    """
+    Parse 'Application' column into a list of (proto, token) tuples.
+
+    Supported tokens (case-insensitive):
+      - Bare numbers/ranges (default TCP): '80', '49152-65535'
+      - Explicit protocol: 'tcp:80', 'udp:53', 'tcp/443', 'udp-500-510'
+      - Suffix short-hands: '443t' (tcp), '53u' (udp)
+      - Also accepts '80/tcp', '53/udp'
+
+    Returns: [('tcp','80'), ('udp','53'), ('tcp','49152-65535'), ...]
+    Invalid entries are ignored.
+    """
+    s = str(app_field).strip()
+    if not s or s.lower() == "any":
+        return []
+    parts = [p.strip() for p in s.split(",") if p.strip()]
+    out = []
+    for p in parts:
+        p_l = p.lower()
+        proto = None
+        num = None
+
+        m = re.match(r'^(tcp|udp)[:/\-]?(\d{1,5}(?:-\d{1,5})?)$', p_l)
+        if m:
+            proto, num = m.group(1), m.group(2)
+        else:
+            m = re.match(r'^(\d{1,5}(?:-\d{1,5})?)[/\-](tcp|udp)$', p_l)
+            if m:
+                num, proto = m.group(1), m.group(2)
+            else:
+                m = re.match(r'^(\d{1,5})([tu])$', p_l)
+                if m:
+                    num, proto = m.group(1), ('tcp' if m.group(2) == 't' else 'udp')
+
+        # Default TCP for bare numbers / numeric ranges
+        if proto is None:
+            if re.fullmatch(r'\d{1,5}', p_l):
+                num, proto = p_l, 'tcp'
+            elif re.fullmatch(r'\d{1,5}-\d{1,5}', p_l):
+                a, b = map(int, p_l.split("-"))
+                if 0 <= a <= 65535 and 0 <= b <= 65535 and a <= b:
+                    num, proto = f"{a}-{b}", 'tcp'
+
+        # Validate and append
+        if proto and num:
+            if "-" in num:
+                a, b = map(int, num.split("-"))
+                if 0 <= a <= 65535 and 0 <= b <= 65535 and a <= b:
+                    out.append((proto, num))
+            else:
+                n = int(num)
+                if 0 <= n <= 65535:
+                    out.append((proto, num))
+    return out
+
+
+def app_name(proto: str, token: str) -> str:
+    return f"{proto}-{token}"
+
+
+# ---------------------- Zone mapping ----------------------
+
+def load_zone_maps(zone_dir: str):
+    """
+    Load all zone_mapping_*.csv in zone_dir.
+    Each CSV must have columns 'Network' and 'Zone' (case/spacing flexible).
+    Returns: {firewall_name: [(ip_network, zone), ...]}
+    """
+    zone_maps = {}
+    for fname in os.listdir(zone_dir):
+        if not (fname.startswith("zone_mapping_") and fname.endswith(".csv")):
+            continue
+        df = pd.read_csv(os.path.join(zone_dir, fname))
+        df.columns = df.columns.str.strip().str.lower()
+        if "network" not in df.columns or "zone" not in df.columns:
+            continue
+        fw = fname.replace(".csv", "")
+        nets = []
+        for _, r in df.iterrows():
+            try:
+                net = ipaddress.ip_network(str(r["network"]).strip(), strict=False)
+                z = str(r["zone"]).strip()
+                nets.append((net, z))
+            except Exception:
+                # skip malformed rows
+                continue
+        zone_maps[fw] = nets
+    if not zone_maps:
+        raise ValueError("No valid zone mappings found in zone_dir")
+    return zone_maps
+
+
+def map_zone_on_fw(ip_str: str, nets):
+    """Map an IP to a zone using a single firewall's nets. Unmatched => 'untrust'."""
+    s = str(ip_str).strip()
+    if s.lower() == "any":
+        return "untrust"
+    ip = ipaddress.ip_network(s + ("" if "/" in s else "/32"), strict=False)
+    for net, zone in nets:
+        if net.overlaps(ip):
+            return zone.strip()
+    return "untrust"
+
+
+# ---------------------- Sorting helpers ----------------------
+
+def port_key(token: str):
+    """Sort ports/ranges deterministically (lo, hi)."""
+    a = token.split('-')
+    lo = int(a[0])
+    hi = int(a[1]) if len(a) == 2 else lo
+    return (lo, hi)
+
+
+# ---------------------- Core generator ----------------------
+
+def generate_configs(request_file: str, zone_dir: str, output_dir: str):
+    os.makedirs(output_dir, exist_ok=True)
+
+    # Load request
+    req = pd.read_csv(request_file)
+    req.columns = req.columns.str.strip().str.replace(" ", "_").str.lower()
+    required = {"source_hostname", "source_address", "destination_hostname",
+                "destination_address", "application", "action", "policy_name"}
+    missing = required - set(req.columns)
+    if missing:
+        raise ValueError(f"Missing required request columns: {sorted(missing)}")
+
+    # Load zone maps
+    zone_maps = load_zone_maps(zone_dir)
+
+    # Accumulators
+    fw_apps = defaultdict(set)             # {fw: {(proto, token)}}
+    fw_ab_src = defaultdict(set)           # {fw: {(zone, name, ip)}}
+    fw_ab_dst = defaultdict(set)           # {fw: {(zone, name, ip)}}
+    # Merged policies per firewall:
+    # {fw: {(from_zone, to_zone, policy, src, dst, action): set(app_names)}}
+    fw_policy_map = defaultdict(lambda: defaultdict(set))
+
+    skipped_same_zone = 0
+
+    # Build per-firewall maps
+    for _, r in req.iterrows():
+        src_h, src_ip = r["source_hostname"], r["source_address"]
+        dst_h, dst_ip = r["destination_hostname"], r["destination_address"]
+        tokens = parse_port_tokens(r.get("application", ""))
+        action = str(r.get("action", "")).strip() or "permit"
+        policy = str(r.get("policy_name", "")).strip() or "policy"
+
+        for fw, nets in zone_maps.items():
+            fz = map_zone_on_fw(src_ip, nets)
+            tz = map_zone_on_fw(dst_ip, nets)
+
+            # Enforce cross-zone only (on this firewall)
+            if fz == tz:
+                skipped_same_zone += 1
+                continue
+
+            # Catalog applications
+            for p, t in tokens:
+                fw_apps[fw].add((p, t))
+
+            # Address-books (record; don't add 'any' as a destination)
+            fw_ab_src[fw].add((fz, src_h, src_ip))
+            if str(dst_ip).lower() != "any":
+                fw_ab_dst[fw].add((tz, dst_h, dst_ip))
+
+            # Merge key; consolidate apps per identical policy tuple
+            key = (fz, tz, policy, src_h, (dst_h if str(dst_ip).lower() != "any" else "any"), action)
+            for an in [app_name(p, t) for p, t in tokens]:
+                fw_policy_map[fw][key].add(an)
+
+    # Emit per-firewall outputs
+    written = []
+    for fw in sorted(fw_policy_map.keys()):
+        lines = []
+
+        # Applications (sorted by protocol then port/range)
+        lines.append("# === Applications (TCP/UDP) ===")
+        for proto, token in sorted(fw_apps[fw], key=lambda x: (x[0], port_key(x[1]))):
+            lines.append(f"set applications application {app_name(proto, token)} protocol {proto} destination-port {token}")
+        lines.append("")
+
+        # Address-books (sources then destinations, deterministic)
+        lines.append("# === Address-Book (sources) ===")
+        for zone, name, ip in sorted(fw_ab_src[fw], key=lambda x: (x[0], x[1], x[2])):
+            lines.append(f"set security zones security-zone {zone} address-book address {name} {ip}")
+        lines.append("")
+
+        lines.append("# === Address-Book (destinations) ===")
+        for zone, name, ip in sorted(fw_ab_dst[fw], key=lambda x: (x[0], x[1], x[2])):
+            lines.append(f"set security zones security-zone {zone} address-book address {name} {ip}")
+        lines.append("")
+
+        # Policies (merged)
+        lines.append("# === Policies (cross-zone only; unmatched -> untrust; merged) ===")
+        merged_rows = sorted(
+            fw_policy_map[fw].items(),
+            key=lambda kv: (kv[0][0], kv[0][1], kv[0][2], kv[0][3], kv[0][4])
+        )
+        for key, apps in merged_rows:
+            fz, tz, policy, src, dst, action = key
+            dst_any = (dst == "any")
+            lines.append(f"set security policies from-zone {fz} to-zone {tz} policy {policy} match source-address {src}")
+            if dst_any:
+                lines.append(f"set security policies from-zone {fz} to-zone {tz} policy {policy} match destination-address any")
+            else:
+                lines.append(f"set security policies from-zone {fz} to-zone {tz} policy {policy} match destination-address {dst}")
+            if apps:
+                for app in sorted(apps):
+                    lines.append(f"set security policies from-zone {fz} to-zone {tz} policy {policy} match application {app}")
+            else:
+                lines.append(f"set security policies from-zone {fz} to-zone {tz} policy {policy} match application any")
+            lines.append(f"set security policies from-zone {fz} to-zone {tz} policy {policy} match dynamic-application none")
+            lines.append(f"set security policies from-zone {fz} to-zone {tz} policy {policy} then {action}")
+            lines.append(f"set security policies from-zone {fz} to-zone {tz} policy {policy} then log session-init")
+            lines.append("")
+
+        out = os.path.join(output_dir, f"{fw}_srx_policies_cross_untrust_merged.txt")
+        with open(out, "w") as f:
+            f.write("\n".join(lines))
+        written.append(out)
+
+    return written
+
+
+# ---------------------- CLI ----------------------
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Generate SRX policies per firewall (cross-device aware, untrust fallback, merged duplicates)"
+    )
+    ap.add_argument("--request-file", required=True, help="Path to firewall_request.csv")
+    ap.add_argument("--zone-dir", required=True, help="Directory containing zone_mapping_*.csv files")
+    ap.add_argument("--output-dir", required=True, help="Directory to write per-firewall configs")
+    args = ap.parse_args()
+
+    files = generate_configs(args.request_file, args.zone_dir, args.output_dir)
+    print("Wrote:", *files, sep="\n - ")
+
+
+if __name__ == "__main__":
+    main()
