@@ -163,13 +163,18 @@ def load_zone_maps(zone_dir: str):
                 nets.append((net, zone_s))
             except Exception:
                 continue
+        nets.sort(key=lambda x: x[0].prefixlen, reverse=True)
         zone_maps[fw] = nets
     if not zone_maps:
         raise ValueError("No valid zone mappings found in zone_dir")
     return zone_maps
 
 def map_zone_on_fw(ip_str: str, nets):
-    """Map an IP to a zone using a single firewall's nets. Unmatched => 'untrust'."""
+    """Map an IP to a zone using a single firewall's nets.
+
+    ``nets`` must be pre-sorted by descending prefix length for longest-prefix
+    matching. Unmatched => 'untrust'.
+    """
     s = str(ip_str).strip()
     if s.lower() == "any":
         return "untrust"
