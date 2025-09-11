@@ -273,7 +273,8 @@ def generate_configs(request_file: str, zone_dir: str, output_dir: str):
                         continue
 
                     # Address-book entries
-                    fw_ab_src[fw].add((fz, src_name, src_ip))
+                    if str(src_ip).lower() != "any":
+                        fw_ab_src[fw].add((fz, src_name, src_ip))
                     if str(dst_ip).lower() != "any":
                         fw_ab_dst[fw].add((tz, dst_name, dst_ip))
 
