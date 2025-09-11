@@ -215,6 +215,212 @@ class DSU:
 
 # --------------------------------- Core -----------------------------------
 
+def expand_row(r: pd.Series) -> List[Dict[str, object]]:
+    """Expand a single request row into concrete src/dst/app combinations."""
+    src_h_list = _strip_label_lines(_split_cell(r["source_hostname"]))
+    src_ip_list = _split_cell(r["source_address"])
+    dst_h_list = _strip_label_lines(_split_cell(r["destination_hostname"]))
+    dst_ip_list = _split_cell(r["destination_address"])
+
+    if not src_h_list:
+        src_h_list = [str(r["source_hostname"]).strip()]
+    if not src_ip_list:
+        src_ip_list = [str(r["source_address"]).strip()]
+    if not dst_h_list:
+        dst_h_list = [str(r["destination_hostname"]).strip()]
+    if not dst_ip_list:
+        dst_ip_list = [str(r["destination_address"]).strip()]
+
+    src_pairs = _pair_or_product(src_h_list, src_ip_list)  # [(src_h, src_ip)]
+    dst_pairs = _pair_or_product(dst_h_list, dst_ip_list)  # [(dst_h, dst_ip)]
+
+    tokens = parse_port_tokens(r.get("application", ""))    # [(proto, token)]
+    app_list = [app_name(p, t) for p, t in tokens] or ["any"]
+
+    action = (str(r.get("action", "")).strip() or "permit")
+    policy = (str(r.get("policy_name", "")).strip() or "policy")
+
+    out: List[Dict[str, object]] = []
+    for (src_h, src_ip) in src_pairs:
+        src_name = src_h if src_h else (f"src-{src_ip}".strip())
+        for (dst_h, dst_ip) in dst_pairs:
+            dst_name = dst_h if dst_h else (f"dst-{dst_ip}".strip())
+            out.append(
+                {
+                    "src_name": src_name,
+                    "src_ip": src_ip,
+                    "dst_name": dst_name,
+                    "dst_ip": dst_ip,
+                    "apps": app_list,
+                    "app_tokens": tokens,
+                    "action": action,
+                    "policy": policy,
+                }
+            )
+    return out
+
+
+def build_groups(req: pd.DataFrame, zone_maps):
+    """Build per-firewall groupings and address-book/app catalogs."""
+    fw_apps = defaultdict(set)       # {fw: {(proto, token)}}
+    fw_ab_src = defaultdict(set)     # {fw: {(zone, name, ip)}}
+    fw_ab_dst = defaultdict(set)     # {fw: {(zone, name, ip)}}
+
+    # { fw: { (fz, tz, policy, action): [ {'src':..., 'dst':..., 'app':...}, ... ] } }
+    fw_groups_elems: Dict[str, Dict[Tuple[str, str, str, str], List[Dict[str, str]]]] = \
+        defaultdict(lambda: defaultdict(list))
+
+    for _, r in req.iterrows():
+        for exp in expand_row(r):
+            src_name = exp["src_name"]
+            src_ip = exp["src_ip"]
+            dst_name = exp["dst_name"]
+            dst_ip = exp["dst_ip"]
+            apps = exp["apps"]
+
+            for fw, nets in zone_maps.items():
+                fz = map_zone_on_fw(src_ip, nets)
+                tz = map_zone_on_fw(dst_ip, nets)
+                if fz == tz:
+                    continue
+
+                fw_ab_src[fw].add((fz, src_name, src_ip))
+                if str(dst_ip).lower() != "any":
+                    fw_ab_dst[fw].add((tz, dst_name, dst_ip))
+
+                gkey = (fz, tz, exp["policy"], exp["action"])
+                for a in apps:
+                    fw_groups_elems[fw][gkey].append({"src": src_name, "dst": dst_name, "app": a})
+                    if a != "any":
+                        for proto, port in exp["app_tokens"]:
+                            fw_apps[fw].add((proto, port))
+
+    return fw_apps, fw_ab_src, fw_ab_dst, fw_groups_elems
+
+
+def emit_firewall_config(fw: str, apps, ab_src, ab_dst, groups, output_dir: str) -> str:
+    """Emit configuration for a single firewall and return written path."""
+    lines = []
+
+    # Applications (sorted by protocol then port/range)
+    lines.append("# === Applications (TCP/UDP) ===")
+    for proto, token in sorted(apps, key=lambda x: (x[0], port_key(x[1]))):
+        lines.append(
+            f"set applications application {app_name(proto, token)} protocol {proto} destination-port {token}"
+        )
+    lines.append("")
+
+    # Address-books (sources then destinations, deterministic)
+    lines.append("# === Address-Book (sources) ===")
+    for zone, name, ip in sorted(ab_src, key=lambda x: (x[0], x[1], x[2])):
+        nm = name or f"src-{ip}"
+        lines.append(
+            f"set security zones security-zone {zone} address-book address {nm} {ip}"
+        )
+    lines.append("")
+
+    lines.append("# === Address-Book (destinations) ===")
+    for zone, name, ip in sorted(ab_dst, key=lambda x: (x[0], x[1], x[2])):
+        nm = name or f"dst-{ip}"
+        lines.append(
+            f"set security zones security-zone {zone} address-book address {nm} {ip}"
+        )
+    lines.append("")
+
+    # Policies (2-of-3 merged per (fz, tz, policy, action))
+    lines.append("# === Policies (cross-zone only; 2-of-3 merged) ===")
+    for gkey, elems in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2])):
+        fz, tz, policy, action = gkey
+
+        # Build union–find over elements with same (src,dst) OR (src,app) OR (dst,app)
+        n = len(elems)
+        dsu = DSU(n)
+
+        by_sd: Dict[Tuple[str, str], List[int]] = defaultdict(list)
+        by_sa: Dict[Tuple[str, str], List[int]] = defaultdict(list)
+        by_da: Dict[Tuple[str, str], List[int]] = defaultdict(list)
+
+        for i, e in enumerate(elems):
+            by_sd[(e["src"], e["dst"])].append(i)
+            by_sa[(e["src"], e["app"])].append(i)
+            by_da[(e["dst"], e["app"])].append(i)
+
+        def union_all(buckets: Dict[Tuple[str, str], List[int]]):
+            for _, idxs in buckets.items():
+                if len(idxs) > 1:
+                    first = idxs[0]
+                    for j in idxs[1:]:
+                        dsu.union(first, j)
+
+        union_all(by_sd)
+        union_all(by_sa)
+        union_all(by_da)
+
+        # Collect clusters
+        clusters: Dict[int, List[Dict[str, str]]] = defaultdict(list)
+        for i, e in enumerate(elems):
+            root = dsu.find(i)
+            clusters[root].append(e)
+
+        # Emit one policy per cluster
+        for _, members in sorted(
+            clusters.items(),
+            key=lambda kv: (min(m["src"] for m in kv[1]), min(m["dst"] for m in kv[1])),
+        ):
+            srcs = sorted({m["src"] for m in members})
+            dsts_raw = {m["dst"] for m in members}
+            apps_raw = {m["app"] for m in members}
+
+            # Destination any collapse
+            dst_any = "any" in dsts_raw
+            dsts = [] if dst_any else sorted(dsts_raw)
+
+            # Application any collapse
+            app_any = "any" in apps_raw
+            apps = [] if app_any else sorted(apps_raw)
+
+            # Emit matches
+            for src in srcs:
+                lines.append(
+                    f"set security policies from-zone {fz} to-zone {tz} policy {policy} match source-address {src}"
+                )
+
+            if dst_any:
+                lines.append(
+                    f"set security policies from-zone {fz} to-zone {tz} policy {policy} match destination-address any"
+                )
+            else:
+                for dst in dsts:
+                    lines.append(
+                        f"set security policies from-zone {fz} to-zone {tz} policy {policy} match destination-address {dst}"
+                    )
+
+            if app_any or not apps:
+                lines.append(
+                    f"set security policies from-zone {fz} to-zone {tz} policy {policy} match application any"
+                )
+            else:
+                for a in apps:
+                    lines.append(
+                        f"set security policies from-zone {fz} to-zone {tz} policy {policy} match application {a}"
+                    )
+
+            lines.append(
+                f"set security policies from-zone {fz} to-zone {tz} policy {policy} match dynamic-application none"
+            )
+            lines.append(
+                f"set security policies from-zone {fz} to-zone {tz} policy {policy} then {action}"
+            )
+            lines.append(
+                f"set security policies from-zone {fz} to-zone {tz} policy {policy} then log session-init"
+            )
+            lines.append("")
+
+    out = os.path.join(output_dir, f"{fw}_srx_policies_cross_untrust_merged.txt")
+    with open(out, "w") as f:
+        f.write("\n".join(lines))
+    return out
+
 def generate_configs(request_file: str, zone_dir: str, output_dir: str):
     os.makedirs(output_dir, exist_ok=True)
 
@@ -230,166 +436,18 @@ def generate_configs(request_file: str, zone_dir: str, output_dir: str):
     # Load zone maps
     zone_maps = load_zone_maps(zone_dir)
 
-    # Accumulators
-    fw_apps = defaultdict(set)       # {fw: {(proto, token)}}
-    fw_ab_src = defaultdict(set)     # {fw: {(zone, name, ip)}}
-    fw_ab_dst = defaultdict(set)     # {fw: {(zone, name, ip)}}
+    fw_apps, fw_ab_src, fw_ab_dst, fw_groups_elems = build_groups(req, zone_maps)
 
-    # { fw: { (fz, tz, policy, action): [ {'src':..., 'dst':..., 'app':...}, ... ] } }
-    fw_groups_elems: Dict[str, Dict[Tuple[str,str,str,str], List[Dict[str,str]]]] = \
-        defaultdict(lambda: defaultdict(list))
-
-    # Build per-firewall groups with multi-value expansion
-    for _, r in req.iterrows():
-        src_h_list = _strip_label_lines(_split_cell(r["source_hostname"]))
-        src_ip_list = _split_cell(r["source_address"])
-        dst_h_list = _strip_label_lines(_split_cell(r["destination_hostname"]))
-        dst_ip_list = _split_cell(r["destination_address"])
-
-        if not src_h_list: src_h_list = [str(r["source_hostname"]).strip()]
-        if not src_ip_list: src_ip_list = [str(r["source_address"]).strip()]
-        if not dst_h_list: dst_h_list = [str(r["destination_hostname"]).strip()]
-        if not dst_ip_list: dst_ip_list = [str(r["destination_address"]).strip()]
-
-        src_pairs = _pair_or_product(src_h_list, src_ip_list)  # [(src_h, src_ip)]
-        dst_pairs = _pair_or_product(dst_h_list, dst_ip_list)  # [(dst_h, dst_ip)]
-
-        tokens = parse_port_tokens(r.get("application", ""))    # [(proto, token)]
-        app_list = [app_name(p, t) for p, t in tokens] or ["any"]
-
-        action = (str(r.get("action", "")).strip() or "permit")
-        policy = (str(r.get("policy_name", "")).strip() or "policy")
-
-        for (src_h, src_ip) in src_pairs:
-            src_name = src_h if src_h else (f"src-{src_ip}".strip())
-
-            for (dst_h, dst_ip) in dst_pairs:
-                dst_name = dst_h if dst_h else (f"dst-{dst_ip}".strip())
-
-                for fw, nets in zone_maps.items():
-                    fz = map_zone_on_fw(src_ip, nets)
-                    tz = map_zone_on_fw(dst_ip, nets)
-                    if fz == tz:
-                        continue
-
-                    # Address-book entries
-                    fw_ab_src[fw].add((fz, src_name, src_ip))
-                    if str(dst_ip).lower() != "any":
-                        fw_ab_dst[fw].add((tz, dst_name, dst_ip))
-
-                    gkey = (fz, tz, policy, action)
-                    for a in app_list:
-                        fw_groups_elems[fw][gkey].append({"src": src_name, "dst": dst_name, "app": a})
-                        # Catalog apps for application definitions (skip 'any')
-                        if a != "any":
-                            # We also need protocol/port tokens for app definitions:
-                            # a is 'tcp-<port>' or 'udp-<port>' or 'tcp-<a-b>' etc.
-                            try:
-                                proto, port = a.split("-", 1)
-                                if proto in ("tcp", "udp"):
-                                    fw_apps[fw].add((proto, port))
-                            except ValueError:
-                                pass
-
-    # Emit per-firewall outputs
     written = []
     for fw in sorted(fw_groups_elems.keys()):
-        lines = []
-
-        # Applications (sorted by protocol then port/range)
-        lines.append("# === Applications (TCP/UDP) ===")
-        for proto, token in sorted(fw_apps[fw], key=lambda x: (x[0], port_key(x[1]))):
-            lines.append(f"set applications application {app_name(proto, token)} protocol {proto} destination-port {token}")
-        lines.append("")
-
-        # Address-books (sources then destinations, deterministic)
-        lines.append("# === Address-Book (sources) ===")
-        for zone, name, ip in sorted(fw_ab_src[fw], key=lambda x: (x[0], x[1], x[2])):
-            nm = name or f"src-{ip}"
-            lines.append(f"set security zones security-zone {zone} address-book address {nm} {ip}")
-        lines.append("")
-
-        lines.append("# === Address-Book (destinations) ===")
-        for zone, name, ip in sorted(fw_ab_dst[fw], key=lambda x: (x[0], x[1], x[2])):
-            nm = name or f"dst-{ip}"
-            lines.append(f"set security zones security-zone {zone} address-book address {nm} {ip}")
-        lines.append("")
-
-        # Policies (2-of-3 merged per (fz, tz, policy, action))
-        lines.append("# === Policies (cross-zone only; 2-of-3 merged) ===")
-        for gkey, elems in sorted(fw_groups_elems[fw].items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2])):
-            fz, tz, policy, action = gkey
-
-            # Build union–find over elements with same (src,dst) OR (src,app) OR (dst,app)
-            n = len(elems)
-            dsu = DSU(n)
-
-            by_sd: Dict[Tuple[str,str], List[int]] = defaultdict(list)
-            by_sa: Dict[Tuple[str,str], List[int]] = defaultdict(list)
-            by_da: Dict[Tuple[str,str], List[int]] = defaultdict(list)
-
-            for i, e in enumerate(elems):
-                by_sd[(e["src"], e["dst"])].append(i)
-                by_sa[(e["src"], e["app"])].append(i)
-                by_da[(e["dst"], e["app"])].append(i)
-
-            def union_all(buckets: Dict[Tuple[str,str], List[int]]):
-                for _, idxs in buckets.items():
-                    if len(idxs) > 1:
-                        first = idxs[0]
-                        for j in idxs[1:]:
-                            dsu.union(first, j)
-
-            union_all(by_sd)
-            union_all(by_sa)
-            union_all(by_da)
-
-            # Collect clusters
-            clusters: Dict[int, List[Dict[str,str]]] = defaultdict(list)
-            for i, e in enumerate(elems):
-                root = dsu.find(i)
-                clusters[root].append(e)
-
-            # Emit one policy per cluster
-            for _, members in sorted(clusters.items(), key=lambda kv: (
-                min(m['src'] for m in kv[1]), min(m['dst'] for m in kv[1])
-            )):
-                srcs = sorted({m["src"] for m in members})
-                dsts_raw = {m["dst"] for m in members}
-                apps_raw = {m["app"] for m in members}
-
-                # Destination any collapse
-                dst_any = "any" in dsts_raw
-                dsts = [] if dst_any else sorted(dsts_raw)
-
-                # Application any collapse
-                app_any = "any" in apps_raw
-                apps = [] if app_any else sorted(apps_raw)
-
-                # Emit matches
-                for src in srcs:
-                    lines.append(f"set security policies from-zone {fz} to-zone {tz} policy {policy} match source-address {src}")
-
-                if dst_any:
-                    lines.append(f"set security policies from-zone {fz} to-zone {tz} policy {policy} match destination-address any")
-                else:
-                    for dst in dsts:
-                        lines.append(f"set security policies from-zone {fz} to-zone {tz} policy {policy} match destination-address {dst}")
-
-                if app_any or not apps:
-                    lines.append(f"set security policies from-zone {fz} to-zone {tz} policy {policy} match application any")
-                else:
-                    for a in apps:
-                        lines.append(f"set security policies from-zone {fz} to-zone {tz} policy {policy} match application {a}")
-
-                lines.append(f"set security policies from-zone {fz} to-zone {tz} policy {policy} match dynamic-application none")
-                lines.append(f"set security policies from-zone {fz} to-zone {tz} policy {policy} then {action}")
-                lines.append(f"set security policies from-zone {fz} to-zone {tz} policy {policy} then log session-init")
-                lines.append("")
-
-        out = os.path.join(output_dir, f"{fw}_srx_policies_cross_untrust_merged.txt")
-        with open(out, "w") as f:
-            f.write("\n".join(lines))
+        out = emit_firewall_config(
+            fw,
+            fw_apps[fw],
+            fw_ab_src[fw],
+            fw_ab_dst[fw],
+            fw_groups_elems[fw],
+            output_dir,
+        )
         written.append(out)
 
     return written
