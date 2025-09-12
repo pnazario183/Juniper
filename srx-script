@@ -28,7 +28,11 @@ from collections import defaultdict
 import itertools
 from typing import Iterable, List, Dict, Tuple
 import pandas as pd
+import logging
 import warnings
+
+logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
+logger = logging.getLogger(__name__)
 
 # Optional: silence a noisy NumPy longdouble warning seen on some Linux builds
 warnings.filterwarnings("ignore", message=r"Signature .*longdouble.*", category=UserWarning)
@@ -85,47 +89,53 @@ def parse_port_tokens(app_field: str) -> List[Tuple[str, str]]:
     parts = [p.strip().lower() for p in DELIMS.split(s) if p.strip()]
     out: List[Tuple[str, str]] = []
 
-    def add(proto: str, num: str):
+    def add(proto: str, num: str, raw: str):
         if "-" in num:
             try:
                 a, b = map(int, num.split("-"))
                 if 0 <= a <= 65535 and 0 <= b <= 65535 and a <= b:
                     out.append((proto, f"{a}-{b}"))
+                    return
             except Exception:
-                return
+                pass
         else:
             try:
                 n = int(num)
                 if 0 <= n <= 65535:
                     out.append((proto, str(n)))
+                    return
             except Exception:
-                return
+                pass
+        logger.warning("Invalid application token: %s", raw)
 
     for p in parts:
         # 1) proto first: tcp:80 / tcp/443 / udp-500-510
         m = re.match(r"^(tcp|udp)[:/\-]?(\d{1,5}(?:-\d{1,5})?)$", p)
         if m:
-            add(m.group(1), m.group(2))
+            add(m.group(1), m.group(2), p)
             continue
         # 2) number first: 80/tcp or 53-55/udp
         m = re.match(r"^(\d{1,5}(?:-\d{1,5})?)/(tcp|udp)$", p)
         if m:
-            add(m.group(2), m.group(1))
+            add(m.group(2), m.group(1), p)
             continue
         # 3) suffix shorthand: 443t or 53u
         m = re.match(r"^(\d{1,5})([tu])$", p)
         if m:
-            add('tcp' if m.group(2) == 't' else 'udp', m.group(1))
+            add('tcp' if m.group(2) == 't' else 'udp', m.group(1), p)
             continue
         # 4) bare number or range -> default TCP
         if re.fullmatch(r"\d{1,5}", p):
-            add('tcp', p)
+            add('tcp', p, p)
             continue
         if re.fullmatch(r"\d{1,5}-\d{1,5}", p):
             a, b = map(int, p.split("-"))
             if 0 <= a <= 65535 and 0 <= b <= 65535 and a <= b:
-                add('tcp', p)
+                add('tcp', p, p)
+            else:
+                logger.warning("Invalid application token: %s", p)
             continue
+        logger.warning("Invalid application token: %s", p)
     return out
 
 def app_name(proto: str, token: str) -> str:
@@ -150,19 +160,22 @@ def load_zone_maps(zone_dir: str):
         df = pd.read_csv(os.path.join(zone_dir, fname))
         df.columns = df.columns.str.strip().str.lower()
         if "network" not in df.columns or "zone" not in df.columns:
+            logger.warning("%s missing required columns 'Network' and 'Zone'", fname)
             continue
         fw = fname.replace(".csv", "")
         nets = []
         for _, r in df.iterrows():
-            try:
-                net_s = str(r["network"]).strip()
-                zone_s = str(r["zone"]).strip()
-                if not net_s or not zone_s:
-                    continue
-                net = ipaddress.ip_network(net_s, strict=False)
-                nets.append((net, zone_s))
-            except Exception:
+            net_s = str(r.get("network", "")).strip()
+            zone_s = str(r.get("zone", "")).strip()
+            if not net_s or not zone_s:
+                logger.warning("%s row missing Network or Zone: %s", fname, r.to_dict())
                 continue
+            try:
+                net = ipaddress.ip_network(net_s, strict=False)
+            except Exception:
+                logger.warning("Failed to parse network '%s' in %s", net_s, fname)
+                continue
+            nets.append((net, zone_s))
         nets.sort(key=lambda x: x[0].prefixlen, reverse=True)
         zone_maps[fw] = nets
     if not zone_maps:
@@ -435,7 +448,15 @@ def main():
     ap.add_argument("--request-file", required=True, help="Path to firewall_request.csv")
     ap.add_argument("--zone-dir", required=True, help="Directory containing zone_mapping_*.csv files")
     ap.add_argument("--output-dir", required=True, help="Directory to write per-firewall configs")
+    ap.add_argument("-v", "--verbose", action="count", default=0, help="Increase logging verbosity (use -vv for debug)")
     args = ap.parse_args()
+
+    level = logging.WARNING
+    if args.verbose == 1:
+        level = logging.INFO
+    elif args.verbose >= 2:
+        level = logging.DEBUG
+    logging.getLogger().setLevel(level)
 
     files = generate_configs(args.request_file, args.zone_dir, args.output_dir)
     print("Wrote:", *files, sep="\n - ")
