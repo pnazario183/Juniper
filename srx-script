@@ -153,10 +153,10 @@ def load_zone_maps(zone_dir: str):
             continue
         fw = fname.replace(".csv", "")
         nets = []
-        for _, r in df.iterrows():
+        for r in df.itertuples(index=False):
             try:
-                net_s = str(r["network"]).strip()
-                zone_s = str(r["zone"]).strip()
+                net_s = str(r.network).strip()
+                zone_s = str(r.zone).strip()
                 if not net_s or not zone_s:
                     continue
                 net = ipaddress.ip_network(net_s, strict=False)
@@ -221,9 +221,12 @@ class DSU:
 
 # --------------------------------- Core -----------------------------------
 
-def expand_row(r: pd.Series):
+def expand_row(r):
     """
     Expand a request CSV row into normalized lists.
+
+    ``r`` may be a pandas ``Series`` or the named tuple returned by
+    ``DataFrame.itertuples``.
 
     Returns:
         src_pairs: [(src_name, src_ip)]
@@ -232,19 +235,23 @@ def expand_row(r: pd.Series):
         action: str
         policy: str
     """
-    src_h_list = _strip_label_lines(_split_cell(r["source_hostname"]))
-    src_ip_list = _split_cell(r["source_address"])
-    dst_h_list = _strip_label_lines(_split_cell(r["destination_hostname"]))
-    dst_ip_list = _split_cell(r["destination_address"])
+    # Support both Series (``r[...]``) and namedtuple attributes (``r.field``)
+    get = (lambda key, default=None: getattr(r, key, default)
+           if hasattr(r, key) else r.get(key, default))
+
+    src_h_list = _strip_label_lines(_split_cell(get("source_hostname")))
+    src_ip_list = _split_cell(get("source_address"))
+    dst_h_list = _strip_label_lines(_split_cell(get("destination_hostname")))
+    dst_ip_list = _split_cell(get("destination_address"))
 
     if not src_h_list:
-        src_h_list = [str(r["source_hostname"]).strip()]
+        src_h_list = [str(get("source_hostname")).strip()]
     if not src_ip_list:
-        src_ip_list = [str(r["source_address"]).strip()]
+        src_ip_list = [str(get("source_address")).strip()]
     if not dst_h_list:
-        dst_h_list = [str(r["destination_hostname"]).strip()]
+        dst_h_list = [str(get("destination_hostname")).strip()]
     if not dst_ip_list:
-        dst_ip_list = [str(r["destination_address"]).strip()]
+        dst_ip_list = [str(get("destination_address")).strip()]
 
     src_pairs_raw = _pair_or_product(src_h_list, src_ip_list)
     dst_pairs_raw = _pair_or_product(dst_h_list, dst_ip_list)
@@ -252,11 +259,11 @@ def expand_row(r: pd.Series):
     src_pairs = [(h if h else (f"src-{ip}".strip()), ip) for h, ip in src_pairs_raw]
     dst_pairs = [(h if h else (f"dst-{ip}".strip()), ip) for h, ip in dst_pairs_raw]
 
-    tokens = parse_port_tokens(r.get("application", ""))
+    tokens = parse_port_tokens(get("application", ""))
     app_list = [app_name(p, t) for p, t in tokens] or ["any"]
 
-    action = (str(r.get("action", "")).strip() or "permit")
-    policy = (str(r.get("policy_name", "")).strip() or "policy")
+    action = (str(get("action", "")).strip() or "permit")
+    policy = (str(get("policy_name", "")).strip() or "policy")
 
     return src_pairs, dst_pairs, app_list, action, policy
 
@@ -271,7 +278,7 @@ def build_groups(req: pd.DataFrame, zone_maps):
     fw_groups_elems: Dict[str, Dict[Tuple[str,str,str,str], List[Dict[str,str]]]] = \
         defaultdict(lambda: defaultdict(list))
 
-    for _, r in req.iterrows():
+    for r in req.itertuples(index=False):
         src_pairs, dst_pairs, app_list, action, policy = expand_row(r)
 
         for src_name, src_ip in src_pairs:
